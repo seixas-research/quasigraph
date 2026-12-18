@@ -11,20 +11,32 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 from ase import Atoms
 
-from . import elements, geometry, neighbors
+from . import elements, geometry, gradients, neighbors
+from .schema import FeatureSchema, build_feature_schema
 
 
 GEOMETRIC_FEATURES = ['CN', 'GCN', 'CN_smooth', 'bond_mean', 'bond_min', 'bond_max', 'bond_std', 'bond_strain']
+SMOOTH_GEOMETRIC_FEATURES = [
+    'CN_smooth', 'GCN_smooth', 'bond_mean_smooth', 'bond_strain_smooth', 'q4_smooth', 'q6_smooth',
+]
+ANGULAR_GEOMETRIC_FEATURES = ['angle_mean', 'angle_std', 'q4', 'q6']
+ALL_GEOMETRIC_FEATURES = [
+    *GEOMETRIC_FEATURES,
+    'GCN_smooth', 'bond_mean_smooth', 'bond_strain_smooth',
+    *ANGULAR_GEOMETRIC_FEATURES,
+    'q4_smooth', 'q6_smooth',
+]
 DEFAULT_CHEMICAL_FEATURES = ('VEC', 'atomic_radius', 'en_pauling', 'electron_affinity')
 DEFAULT_GEOMETRIC_FEATURES = ('CN', 'GCN')
 STRUCTURE_STATISTICS = ('mean', 'min', 'max', 'std')
+BOND_WEIGHT_MODES = ('hard', 'fermi', 'econ')
 
 
 def to_atoms(structure: Any) -> Atoms:
@@ -63,7 +75,11 @@ class QuasiGraph:
                  chemical_features: Sequence[str] | None = None,
                  geometric_features: Sequence[str] | None = None,
                  backend: str = 'dense',
-                 cn_max: float | None = None) -> None:
+                 cn_max: float | None = None,
+                 pad_value: float = 0.0,
+                 pair_cutoffs: Mapping[tuple[str, str], float] | None = None,
+                 bond_weights: Literal['hard', 'fermi', 'econ'] = 'hard',
+                 atom_features: Sequence[str] | None = None) -> None:
         """
         Initialize the QuasiGraph object.
 
@@ -157,6 +173,12 @@ class QuasiGraph:
         """
         if backend not in ('dense', 'vesin'):
             raise ValueError(f"backend must be 'dense' or 'vesin', not {backend!r}")
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if tolerance < -1:
+            raise ValueError("tolerance must be at least -1")
+        if bond_weights not in BOND_WEIGHT_MODES:
+            raise ValueError(f"bond_weights must be one of {BOND_WEIGHT_MODES}, not {bond_weights!r}")
         self.backend = backend
         atoms = to_atoms(atoms)
         self.atoms = atoms
@@ -167,11 +189,21 @@ class QuasiGraph:
         self.show_bonded_atoms: bool = show_bonded_atoms
         self.nmax = nmax
         self.cn_max = cn_max
+        self.pad_value: float = pad_value
+        self.pair_cutoffs: dict[tuple[str, str], float] | None = (
+            geometry._normalize_pair_cutoffs(pair_cutoffs) if pair_cutoffs is not None else None
+        )
+        self.bond_weights: Literal['hard', 'fermi', 'econ'] = bond_weights
         self.chemical_features = list(DEFAULT_CHEMICAL_FEATURES if chemical_features is None else chemical_features)
         self.geometric_features = list(DEFAULT_GEOMETRIC_FEATURES if geometric_features is None else geometric_features)
-        self._geometric_table: dict[str, np.ndarray] | None = None
+        self.atom_features: list[str] = list(atom_features) if atom_features is not None else []
+        self._geometric_table: dict[str, Any] = {}
+        self._offsets: list[int] | None = None
+        self._pair_list: neighbors._PairList | None = None
+        self._smooth_pairs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None = None
 
         positions = self.atoms.get_positions()
+        symbols = self.chemical_symbols
         radii = self.covalent_radii
         cutoff = self._bond_cutoff(radii)
 
@@ -180,20 +212,46 @@ class QuasiGraph:
             if (lengths[self.pbc] == 0).any() or abs(np.linalg.det(self.atoms.cell.complete())) < 1e-12:
                 raise ValueError(f"pbc={self.pbc.tolist()} needs a non-degenerate cell vector along every "
                                  f"periodic axis (cell lengths {lengths.tolist()}); set the cell or pass pbc=False.")
-            self.offsets = geometry.periodic_image_range(self.atoms.cell.complete(), positions, self.pbc, cutoff)
 
         if self.backend == 'vesin':
-            i, j, shifts, distances = neighbors.neighbor_pairs(positions, self.atoms.cell.complete(), self.pbc, cutoff)
-            bonded = distances <= neighbors.pair_bond_threshold(radii, self.tolerance, i, j)
+            needs_smooth = any(f in SMOOTH_GEOMETRIC_FEATURES for f in self.geometric_features)
+            needs_vectors = (
+                any(f in ANGULAR_GEOMETRIC_FEATURES for f in self.geometric_features)
+                or 'q4_smooth' in self.geometric_features
+                or 'q6_smooth' in self.geometric_features
+            )
+            search_cutoff = cutoff + 20 * self.temperature if needs_smooth else cutoff
+            if needs_vectors:
+                i, j, shifts, distances, vectors = neighbors.neighbor_pairs(
+                    positions, self.atoms.cell.complete(), self.pbc, search_cutoff, return_vectors=True)
+            else:
+                i, j, shifts, distances = neighbors.neighbor_pairs(
+                    positions, self.atoms.cell.complete(), self.pbc, search_cutoff)
+                vectors = None
+            if needs_smooth:
+                self._smooth_pairs = (i, j, distances, vectors)
+            threshold_pairs = neighbors.pair_bond_threshold(
+                radii, self.tolerance, i, j, symbols=symbols, pair_cutoffs=self.pair_cutoffs)
+            bonded = distances <= threshold_pairs
             self.pairs = {'i': i[bonded], 'j': j[bonded], 'shifts': shifts[bonded], 'distances': distances[bonded]}
+            self._pair_list = neighbors._PairList(
+                len(self.atoms),
+                self.pairs['i'],
+                self.pairs['j'],
+                self.pairs['shifts'],
+                self.pairs['distances'],
+                vectors[bonded] if vectors is not None else None,
+            )
             self.cn = neighbors.coordination_numbers(self.pairs['i'], len(self.atoms))
             self.bonded_atoms = neighbors.neighbor_lists(self.pairs['i'], self.pairs['j'], len(self.atoms))
         else:
-            self.bond_threshold = geometry.bond_threshold(radii, self.tolerance)
+            self.bond_threshold = geometry.bond_threshold(
+                radii, self.tolerance, symbols=symbols, pair_cutoffs=self.pair_cutoffs)
             threshold = self.bond_threshold
             if any(self.pbc):
-                self.distances_tensor = geometry.distance_tensor(positions, self.atoms.cell, self.get_offsets())
-                self.bonds = geometry.bonds_from_distance_tensor(self.distances_tensor, threshold)
+                offsets_list = self.get_offsets()
+                self.distances_tensor = geometry.distance_tensor(positions, self.atoms.cell, offsets_list)
+                self.bonds = geometry.bonds_from_distance_tensor(self.distances_tensor, threshold, offsets_list)
             else:
                 self.distances = geometry.distance_matrix(positions)
                 self.bonds = geometry.bonds_from_distance_matrix(self.distances, threshold)
@@ -202,8 +260,11 @@ class QuasiGraph:
         self.gcn = self.get_gcn()
 
     def _bond_cutoff(self, radii):
-        """Longest possible bond length, (1 + tolerance) * 2 * the largest covalent radius."""
-        return (1 + self.tolerance) * 2 * float(np.max(radii)) if len(radii) else 0.0
+        """Longest possible bond length, including any ``pair_cutoffs`` overrides."""
+        base = (1 + self.tolerance) * 2 * float(np.max(radii)) if len(radii) else 0.0
+        if self.pair_cutoffs:
+            return max(base, max(self.pair_cutoffs.values(), default=0.0))
+        return base
 
     @property
     def adjacency(self) -> np.ndarray:
@@ -222,8 +283,35 @@ class QuasiGraph:
         """Covalent radius (angstrom) of every atom."""
         return elements.covalent_radii(self.chemical_symbols)
 
+    @property
+    def offsets(self) -> list[int]:
+        """Number of lattice translations included along each axis (periodic case only; lazy for vesin)."""
+        if not any(self.pbc):
+            raise AttributeError("'offsets' is only available for periodic structures")
+        if self._offsets is None:
+            positions = self.atoms.get_positions()
+            cutoff = self._bond_cutoff(self.covalent_radii)
+            self._offsets = geometry.periodic_image_range(self.atoms.cell.complete(), positions, self.pbc, cutoff)
+        return self._offsets
+
     def get_offsets(self) -> list[list[int]]:
         return geometry.periodic_offsets(self.offsets)
+
+    def _bonded_pairs(self, *, with_vectors: bool = False) -> neighbors._PairList:
+        """Canonical sparse bonded pair list for either backend (built lazily for dense)."""
+        if self._pair_list is None:
+            offsets_list = self.get_offsets() if any(self.pbc) else None
+            positions = self.atoms.get_positions() if with_vectors else None
+            cell = np.asarray(self.atoms.cell, dtype=float) if (with_vectors and any(self.pbc)) else None
+            self._pair_list = neighbors.pairs_from_dense(
+                self.bonds, self._bond_distances, offsets_list, positions=positions, cell=cell)
+        elif with_vectors and self._pair_list.vectors is None:
+            pos = self.atoms.get_positions()
+            cell_arr = np.asarray(self.atoms.cell, dtype=float) if any(self.pbc) else np.zeros((3, 3), dtype=float)
+            pl = self._pair_list
+            vecs = (pos[pl.j] + pl.shifts @ cell_arr - pos[pl.i]) if len(pl.i) else np.empty((0, 3), dtype=float)
+            self._pair_list = neighbors._PairList(pl.n_atoms, pl.i, pl.j, pl.shifts, pl.distances, vecs)
+        return self._pair_list
 
     @property
     def distances_list(self) -> list[list[Any]]:
@@ -277,56 +365,177 @@ class QuasiGraph:
     def get_geometric_features(self) -> dict[str, np.ndarray]:
         """
         Per-atom geometric features as a dict of name -> (n_atoms,) array, for
-        every name in ``GEOMETRIC_FEATURES`` (computed once, on first use).
+        every name in ``GEOMETRIC_FEATURES`` (computed lazily and cached).
         """
-        if self._geometric_table is None and self.backend == 'vesin':
-            self._geometric_table = self._geometric_features_from_pairs()
-        if self._geometric_table is None:
-            distances, bonds, radii = self._bond_distances, self.bonds, self.covalent_radii
-            table = {'CN': self.cn, 'GCN': self.gcn, 'CN_smooth': self._dense_smooth_cn()}
-            table.update(geometry.bond_length_statistics(distances, bonds))
-            table['bond_strain'] = geometry.bond_strain(distances, bonds, radii)
-            self._geometric_table = table
+        self._ensure_geometric_features(GEOMETRIC_FEATURES)
+        return {name: self._geometric_table[name] for name in GEOMETRIC_FEATURES}
+
+    def _ensure_geometric_features(self, features: Sequence[str]) -> dict[str, Any]:
+        """Compute and cache only the requested geometric features."""
+        missing = [name for name in features if name not in self._geometric_table]
+        if not missing:
+            return self._geometric_table
+
+        if 'CN' in missing:
+            self._geometric_table['CN'] = self.cn
+        if 'GCN' in missing:
+            self._geometric_table['GCN'] = self.gcn
+
+        if any(name in SMOOTH_GEOMETRIC_FEATURES for name in missing):
+            self._geometric_table.update(self._compute_smooth_features())
+
+        bond_stat_names = {'bond_mean', 'bond_min', 'bond_max', 'bond_std'}
+        if any(name in bond_stat_names for name in missing):
+            if self.backend == 'vesin':
+                stats = neighbors.bond_length_statistics(self.pairs['i'], self.pairs['distances'], len(self.atoms))
+            else:
+                stats = geometry.bond_length_statistics(self._bond_distances, self.bonds)
+            self._geometric_table.update(stats)
+
+        if 'bond_strain' in missing:
+            radii = self.covalent_radii
+            if self.backend == 'vesin':
+                self._geometric_table['bond_strain'] = neighbors.bond_strain(
+                    self.pairs['i'], self.pairs['j'], self.pairs['distances'], radii, len(self.atoms))
+            else:
+                self._geometric_table['bond_strain'] = geometry.bond_strain(
+                    self._bond_distances, self.bonds, radii)
+
+        if any(name in ANGULAR_GEOMETRIC_FEATURES for name in missing):
+            pair_list = self._bonded_pairs(with_vectors=True)
+            assert pair_list.vectors is not None
+            if 'angle_mean' in missing or 'angle_std' in missing:
+                self._geometric_table.update(
+                    neighbors.bond_angle_statistics(pair_list.i, pair_list.vectors, len(self.atoms)))
+            requested_l = [lv for lv in (4, 6) if f'q{lv}' in missing]
+            if requested_l:
+                self._geometric_table.update(
+                    neighbors.steinhardt_q(pair_list.i, pair_list.vectors, len(self.atoms), l_values=requested_l))
         return self._geometric_table
 
-    def _dense_smooth_cn(self):
-        """
-        ``CN_smooth`` from dense distances.  For a periodic structure, the
-        lattice translations reach 20 * ``temperature`` beyond the longest bond,
-        so that the sigmoid tail is not cut off in small or skewed cells.
-        """
-        if not any(self.pbc):
-            return geometry.smooth_coordination_numbers(self.distances, self.bond_threshold, self.temperature)
+    def _smooth_pair_data(
+        self, *, with_vectors: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Pairs within ``cutoff + 20 * temperature`` as ``(i, j, distances, vectors)``."""
+        radii = self.covalent_radii
+        cutoff = self._bond_cutoff(radii) + 20 * self.temperature
+        if self.backend == 'vesin':
+            if self._smooth_pairs is None or (with_vectors and self._smooth_pairs[3] is None):
+                if with_vectors:
+                    si, sj, _, sd, sv = neighbors.neighbor_pairs(
+                        self.atoms.get_positions(), self.atoms.cell.complete(), self.pbc, cutoff, return_vectors=True)
+                else:
+                    si, sj, _, sd = neighbors.neighbor_pairs(
+                        self.atoms.get_positions(), self.atoms.cell.complete(), self.pbc, cutoff)
+                    sv = None
+                self._smooth_pairs = (si, sj, sd, sv)
+            return self._smooth_pairs
+        distances, offsets_list = self._dense_smooth_distances(cutoff)
         positions = self.atoms.get_positions()
-        cutoff = self._bond_cutoff(self.covalent_radii) + 20 * self.temperature
+        if distances.ndim == 2:
+            mask = (distances <= cutoff) & ~np.eye(len(self.atoms), dtype=bool)
+            si, sj = np.nonzero(mask)
+            si_i, sj_i = si.astype(np.int64), sj.astype(np.int64)
+            sv = (positions[sj_i] - positions[si_i]) if with_vectors else None
+            return si_i, sj_i, distances[si_i, sj_i], sv
+        self_mask = np.zeros(distances.shape, dtype=bool)
+        k0 = geometry._home_offset_index(offsets_list)
+        if k0 is not None:
+            idx = np.arange(len(self.atoms))
+            self_mask[k0, idx, idx] = True
+        mask = (~self_mask) & (distances <= cutoff)
+        sk, si, sj = np.nonzero(mask)
+        si_i, sj_i = si.astype(np.int64), sj.astype(np.int64)
+        sv = None
+        if with_vectors:
+            offsets_arr = np.asarray(offsets_list, dtype=np.int64).reshape(-1, 3)
+            shifts = offsets_arr[sk]
+            cell_arr = np.asarray(self.atoms.cell, dtype=float)
+            sv = (positions[sj_i] + shifts @ cell_arr - positions[si_i]) if len(si_i) else np.empty((0, 3), dtype=float)
+        return si_i, sj_i, distances[sk, si_i, sj_i], sv
+
+    def _dense_smooth_distances(self, cutoff: float) -> tuple[np.ndarray, list[list[int]] | None]:
+        """Dense distance matrix or periodic distance tensor covering ``cutoff``."""
+        if not any(self.pbc):
+            return self.distances, None
+        positions = self.atoms.get_positions()
         offsets_list = geometry.periodic_offsets(
             geometry.periodic_image_range(self.atoms.cell.complete(), positions, self.pbc, cutoff))
         if offsets_list == self.get_offsets():
-            distances = self.distances_tensor
-        else:
-            distances = geometry.distance_tensor(positions, self.atoms.cell, offsets_list)
-        return geometry.smooth_coordination_numbers(distances, self.bond_threshold, self.temperature)
+            return self.distances_tensor, offsets_list
+        return geometry.distance_tensor(positions, self.atoms.cell, offsets_list), offsets_list
 
-    def _geometric_features_from_pairs(self):
-        """``get_geometric_features`` from the vesin pair list."""
+    def _compute_smooth_features(self) -> dict[str, np.ndarray]:
+        """Compute smooth CN, GCN, bond stats, and smooth Steinhardt q4/q6."""
         n_atoms, radii = len(self.atoms), self.covalent_radii
-        i, j, distances = self.pairs['i'], self.pairs['j'], self.pairs['distances']
-        # CN_smooth also needs the pairs just beyond the bond threshold, where the sigmoid weight is not yet negligible
-        si, sj, _, sd = neighbors.neighbor_pairs(self.atoms.get_positions(), self.atoms.cell.complete(), self.pbc,
-                                                 self._bond_cutoff(radii) + 20 * self.temperature)
-        threshold = neighbors.pair_bond_threshold(radii, self.tolerance, si, sj)
-        table = {'CN': self.cn, 'GCN': self.gcn,
-                 'CN_smooth': neighbors.smooth_coordination_numbers(si, sd, threshold, self.temperature, n_atoms)}
-        table.update(neighbors.bond_length_statistics(i, distances, n_atoms))
-        table['bond_strain'] = neighbors.bond_strain(i, j, distances, radii, n_atoms)
-        return table
+        cutoff = self._bond_cutoff(radii) + 20 * self.temperature
+        taper_cutoff = cutoff if self.bond_weights == 'fermi' else None
+        needs_smooth_q = ('q4_smooth' in self.geometric_features or 'q6_smooth' in self.geometric_features)
+
+        if self.bond_weights in ('econ', 'fermi') or self.backend == 'vesin' or needs_smooth_q:
+            si, sj, sd, sv = self._smooth_pair_data(with_vectors=needs_smooth_q)
+            if self.bond_weights == 'econ':
+                weights = neighbors.econ_pair_weights(si, sd, n_atoms)
+            else:
+                threshold = neighbors.pair_bond_threshold(
+                    radii, self.tolerance, si, sj, symbols=self.chemical_symbols, pair_cutoffs=self.pair_cutoffs)
+                weights = neighbors.smooth_pair_weights(sd, threshold, self.temperature, taper_cutoff=taper_cutoff)
+            cn_smooth = neighbors.weighted_coordination_numbers(si, weights, n_atoms)
+            out: dict[str, np.ndarray] = {
+                'CN_smooth': cn_smooth,
+                'GCN_smooth': neighbors.weighted_gcn(
+                    si, sj, weights, cn_smooth, self.normalization, self.cn_max),
+                'bond_mean_smooth': neighbors.weighted_bond_mean(si, sd, weights, n_atoms),
+                'bond_strain_smooth': neighbors.weighted_bond_strain(si, sj, sd, weights, radii, n_atoms),
+            }
+            if needs_smooth_q:
+                assert sv is not None
+                qs = neighbors.steinhardt_q(si, sv, n_atoms, l_values=(4, 6), weights=weights)
+                out['q4_smooth'] = qs['q4']
+                out['q6_smooth'] = qs['q6']
+            return out
+        distances, offsets_list = self._dense_smooth_distances(cutoff)
+        weights = geometry.smooth_weights(
+            distances, self.bond_threshold, self.temperature, offsets_list, taper_cutoff=taper_cutoff)
+        cn_smooth = weights.sum(axis=geometry._neighbor_axes(weights))
+        return {
+            'CN_smooth': cn_smooth,
+            'GCN_smooth': geometry.smooth_gcn(weights, cn_smooth, self.normalization, self.cn_max),
+            'bond_mean_smooth': geometry.smooth_bond_mean(distances, weights),
+            'bond_strain_smooth': geometry.smooth_bond_strain(distances, weights, radii),
+        }
+
+    def get_geometric_gradients(
+        self,
+        features: Sequence[str] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """
+        Analytical spatial gradients ``d(feature_a) / d(R_k)`` of shape
+        ``(n_atoms, n_atoms, 3)`` for smooth differentiable geometric features
+        (``gradients.DIFFERENTIABLE_FEATURES``).  Requires ``temperature > 0``
+        and ``bond_weights`` in ``('hard', 'fermi')``.
+        """
+        if self.bond_weights == 'econ':
+            raise NotImplementedError("Analytical gradients currently support bond_weights='hard' or 'fermi'")
+        requested = list(gradients.DIFFERENTIABLE_FEATURES if features is None else features)
+        radii = self.covalent_radii
+        cutoff = self._bond_cutoff(radii) + 20 * self.temperature
+        taper_cutoff = cutoff if self.bond_weights == 'fermi' else None
+        si, sj, sd, sv = self._smooth_pair_data(with_vectors=True)
+        assert sv is not None
+        threshold = neighbors.pair_bond_threshold(
+            radii, self.tolerance, si, sj, symbols=self.chemical_symbols, pair_cutoffs=self.pair_cutoffs)
+        return gradients.compute_smooth_gradients(
+            si, sj, sd, sv, threshold, radii, self.temperature, len(self.atoms),
+            features=requested, normalization=self.normalization, cn_max=self.cn_max, taper_cutoff=taper_cutoff,
+        )
 
     @staticmethod
     def validate_geometric_features(features: Sequence[str]) -> None:
         for feature in features:
-            if feature not in GEOMETRIC_FEATURES:
+            if feature not in ALL_GEOMETRIC_FEATURES:
                 raise ValueError(f"Geometric feature '{feature}' is not recognized. "
-                                 f"Available features: {GEOMETRIC_FEATURES}")
+                                 f"Available features: {ALL_GEOMETRIC_FEATURES}")
 
     def _atom_table(self):
         """One row per atom: the selected chemical features followed by the selected geometric features."""
@@ -338,10 +547,24 @@ class QuasiGraph:
                       for symbol in self.chemical_symbols]
         df = pd.DataFrame(atoms_data)
 
-        # Geometric data
-        geometric = self.get_geometric_features()
+        # Geometric data (computed only for the selected features)
+        geometric = self._ensure_geometric_features(self.geometric_features)
         for feature in self.geometric_features:
             df[feature] = geometric[feature]
+
+        # Optional per-atom electronic/magnetic channels from atoms.arrays
+        for feature in self.atom_features:
+            if feature not in self.atoms.arrays:
+                raise KeyError(
+                    f"Atom feature {feature!r} not found in atoms.arrays "
+                    f"(available: {sorted(self.atoms.arrays)})"
+                )
+            arr = np.asarray(self.atoms.arrays[feature], dtype=float)
+            if arr.shape != (len(self.atoms),):
+                raise ValueError(
+                    f"Atom feature {feature!r} must be 1D with shape ({len(self.atoms)},), got {arr.shape}"
+                )
+            df[feature] = arr
         return df
 
     def _resolve_site(self, site):
@@ -355,7 +578,8 @@ class QuasiGraph:
         return range(len(symbols))[site]
 
     def get_site_environment(self, site: int | str, shells: int = 2,
-                             elements: Sequence[str] | None = None) -> pd.Series:
+                             elements: Sequence[str] | None = None,
+                             nan_policy: Literal['omit', 'propagate'] = 'omit') -> pd.Series:
         """
         Local-environment descriptor of one atom (e.g. an adsorbate) as a
         pandas Series of named features.
@@ -373,6 +597,10 @@ class QuasiGraph:
             Element symbols for the per-element neighbour counts.  Pass the
             same list for every structure of a dataset to get vectors of equal
             length; default is the sorted set of symbols in this structure.
+        nan_policy : {'omit', 'propagate'}, optional
+            How missing chemical values (NaN) are aggregated over a shell:
+            'omit' (default) ignores NaNs; 'propagate' returns NaN if any atom
+            in the shell has a NaN value.
 
         Returns:
         --------
@@ -384,23 +612,20 @@ class QuasiGraph:
             ``shell<k>_<feature>_mean/min/max`` for geometric features.
             Statistics of an empty shell are 0.
         """
+        if nan_policy not in ('omit', 'propagate'):
+            raise ValueError(f"nan_policy must be 'omit' or 'propagate', not {nan_policy!r}")
         index = self._resolve_site(site)
         table = self._atom_table()
         symbols = np.asarray(self.chemical_symbols)
         if elements is None:
             elements = sorted(set(symbols.tolist()))
         positions = self.atoms.get_positions()
-        if any(self.pbc):
-            offsets_list, cell = self.get_offsets(), np.asarray(self.atoms.cell)
-        else:
-            offsets_list, cell = [[0, 0, 0]], np.zeros((3, 3))
+        cell = np.asarray(self.atoms.cell) if any(self.pbc) else np.zeros((3, 3))
 
         features = {f'site_{name}': value for name, value in table.iloc[index].items()}
-        if self.backend == 'vesin':
-            image_shells = geometry.pair_neighbor_shells(self.pairs['i'], self.pairs['j'], self.pairs['shifts'],
-                                                         len(self.atoms), index, shells)
-        else:
-            image_shells = geometry.image_neighbor_shells(self.bonds, offsets_list, index, shells)
+        pair_list = self._bonded_pairs()
+        image_shells = geometry.pair_neighbor_shells(
+            pair_list.i, pair_list.j, pair_list.shifts, len(self.atoms), index, shells)
         for k, (shell, images) in enumerate(image_shells, start=1):
             prefix = f'shell{k}_'
             has_atoms = len(shell) > 0
@@ -413,9 +638,20 @@ class QuasiGraph:
             features[prefix + 'dist_max'] = d.max() if has_atoms else 0.0
             subset = table.iloc[shell]
             for name in self.chemical_features:
-                column = pd.to_numeric(subset[name], errors='coerce')
-                features[prefix + f'{name}_mean'] = column.mean() if has_atoms else 0.0
+                column = pd.to_numeric(subset[name], errors='coerce').to_numpy(dtype=float)
+                if not has_atoms:
+                    features[prefix + f'{name}_mean'] = 0.0
+                elif nan_policy == 'propagate':
+                    features[prefix + f'{name}_mean'] = float(np.mean(column))
+                else:
+                    valid = column[~np.isnan(column)]
+                    features[prefix + f'{name}_mean'] = float(np.mean(valid)) if len(valid) else np.nan
             for name in self.geometric_features:
+                column = subset[name].to_numpy(dtype=float)
+                features[prefix + f'{name}_mean'] = column.mean() if has_atoms else 0.0
+                features[prefix + f'{name}_min'] = column.min() if has_atoms else 0.0
+                features[prefix + f'{name}_max'] = column.max() if has_atoms else 0.0
+            for name in self.atom_features:
                 column = subset[name].to_numpy(dtype=float)
                 features[prefix + f'{name}_mean'] = column.mean() if has_atoms else 0.0
                 features[prefix + f'{name}_min'] = column.min() if has_atoms else 0.0
@@ -423,12 +659,42 @@ class QuasiGraph:
         return pd.Series(features)
 
     def get_site_vector(self, site: int | str, shells: int = 2,
-                        elements: Sequence[str] | None = None) -> np.ndarray:
+                        elements: Sequence[str] | None = None,
+                        nan_policy: Literal['omit', 'propagate'] = 'omit') -> np.ndarray:
         """``get_site_environment`` as a flat float vector."""
-        return self.get_site_environment(site, shells=shells, elements=elements).to_numpy(dtype=float)
+        return self.get_site_environment(site, shells=shells, elements=elements,
+                                         nan_policy=nan_policy).to_numpy(dtype=float)
 
-    def get_structure_features(self, elements: Sequence[str] | None = None,
-                               statistics: Sequence[str] = STRUCTURE_STATISTICS) -> pd.Series:
+    def _resolve_site_weights(
+        self,
+        site_weights: str | Sequence[float] | Callable[[QuasiGraph], Sequence[float]],
+    ) -> np.ndarray:
+        """Turn ``site_weights`` into a validated non-negative (n_atoms,) float array."""
+        n_atoms = len(self.atoms)
+        if isinstance(site_weights, str):
+            if site_weights not in ('surface', 'undercoordinated'):
+                raise ValueError(
+                    f"Unknown site_weights preset {site_weights!r}; available: ('surface', 'undercoordinated')"
+                )
+            if not n_atoms:
+                return np.empty(0, dtype=float)
+            cn_ref = float(self.cn_max) if self.cn_max is not None else float(max(int(np.max(self.cn)), 1))
+            return np.maximum(0.0, 1.0 - np.asarray(self.cn, dtype=float) / cn_ref) ** 2
+        raw = site_weights(self) if callable(site_weights) else site_weights
+        weights = np.asarray(raw, dtype=float)
+        if weights.shape != (n_atoms,):
+            raise ValueError(f"site_weights must have length {n_atoms}, got shape {weights.shape}")
+        if np.any(weights < 0) or np.any(np.isnan(weights)):
+            raise ValueError("site_weights must be finite and non-negative")
+        return weights
+
+    def get_structure_features(
+        self,
+        elements: Sequence[str] | None = None,
+        statistics: Sequence[str] = STRUCTURE_STATISTICS,
+        nan_policy: Literal['propagate', 'omit'] = 'propagate',
+        site_weights: str | Sequence[float] | Callable[[QuasiGraph], Sequence[float]] | None = None,
+    ) -> pd.Series:
         """
         Descriptor of the whole structure as a pandas Series of named features
         that depends neither on the order nor on the number of atoms.
@@ -442,17 +708,24 @@ class QuasiGraph:
         statistics : sequence of str, optional
             Statistics of every per-atom feature over the atoms, among 'mean',
             'min', 'max' and 'std' (population standard deviation; default all).
+        nan_policy : {'propagate', 'omit'}, optional
+            How missing chemical values (NaN) are handled: 'propagate' (default)
+            returns NaN if any atom is NaN; 'omit' ignores NaN entries.
+        site_weights : {'surface', 'undercoordinated'}, array-like, callable, or None, optional
+            Optional per-atom weights for pooling (default None: uniform).
+            When set, 'mean' and 'std' are weighted over atoms and 'min'/'max'
+            are restricted to atoms with positive weight.
 
         Returns:
         --------
             pandas.Series with ``n_atoms``, ``frac_<El>`` (fraction of atoms of
             each element in ``elements``) and ``<feature>_<statistic>`` for
-            every selected chemical and geometric feature.  A feature missing
-            for some atom (NaN, see ``MissingFeatureWarning``) gives NaN
-            statistics.
+            every selected chemical and geometric feature.
         """
+        if nan_policy not in ('propagate', 'omit'):
+            raise ValueError(f"nan_policy must be 'propagate' or 'omit', not {nan_policy!r}")
         functions: dict[str, Callable[[np.ndarray], Any]] = {'mean': np.mean, 'min': np.min, 'max': np.max,
-                                                              'std': np.std}
+                                                             'std': np.std}
         unknown = [name for name in statistics if name not in functions]
         if unknown:
             raise ValueError(f"Unknown statistics {unknown}; available: {list(functions)}")
@@ -461,60 +734,173 @@ class QuasiGraph:
         if elements is None:
             elements = sorted(set(symbols.tolist()))
         n_atoms = len(symbols)
+        weights = self._resolve_site_weights(site_weights) if site_weights is not None else None
 
         features: dict[str, float] = {'n_atoms': n_atoms}
         for element in elements:
             features[f'frac_{element}'] = np.count_nonzero(symbols == element) / n_atoms if n_atoms else 0.0
         for name in table.columns:
             column = table[name].to_numpy(dtype=float)
-            for statistic in statistics:
-                features[f'{name}_{statistic}'] = float(functions[statistic](column)) if n_atoms else 0.0
+            if weights is None:
+                values = column[~np.isnan(column)] if nan_policy == 'omit' else column
+                for statistic in statistics:
+                    if not n_atoms:
+                        features[f'{name}_{statistic}'] = 0.0
+                    elif len(values) == 0:
+                        features[f'{name}_{statistic}'] = np.nan
+                    else:
+                        features[f'{name}_{statistic}'] = float(functions[statistic](values))
+            else:
+                valid = (~np.isnan(column)) if nan_policy == 'omit' else np.ones(n_atoms, dtype=bool)
+                w = weights[valid]
+                v = column[valid]
+                w_sum = float(np.sum(w))
+                pos_vals = v[w > 0]
+                for statistic in statistics:
+                    if not n_atoms:
+                        features[f'{name}_{statistic}'] = 0.0
+                    elif len(v) == 0:
+                        features[f'{name}_{statistic}'] = np.nan
+                    elif nan_policy == 'propagate' and np.isnan(pos_vals).any():
+                        features[f'{name}_{statistic}'] = np.nan
+                    elif w_sum <= 1e-15:
+                        features[f'{name}_{statistic}'] = 0.0
+                    elif statistic == 'mean':
+                        features[f'{name}_mean'] = float(np.sum((w / w_sum) * v))
+                    elif statistic == 'std':
+                        w_norm = w / w_sum
+                        w_mean = float(np.sum(w_norm * v))
+                        features[f'{name}_std'] = float(np.sqrt(np.sum(w_norm * (v - w_mean) ** 2)))
+                    elif statistic == 'min':
+                        features[f'{name}_min'] = float(np.min(pos_vals))
+                    else:
+                        features[f'{name}_max'] = float(np.max(pos_vals))
         return pd.Series(features)
 
-    def get_structure_vector(self, elements: Sequence[str] | None = None,
-                             statistics: Sequence[str] = STRUCTURE_STATISTICS) -> np.ndarray:
+    def get_structure_vector(
+        self,
+        elements: Sequence[str] | None = None,
+        statistics: Sequence[str] = STRUCTURE_STATISTICS,
+        nan_policy: Literal['propagate', 'omit'] = 'propagate',
+        site_weights: str | Sequence[float] | Callable[[QuasiGraph], Sequence[float]] | None = None,
+    ) -> np.ndarray:
         """``get_structure_features`` as a flat float vector."""
-        return self.get_structure_features(elements=elements, statistics=statistics).to_numpy(dtype=float)
+        return self.get_structure_features(
+            elements=elements, statistics=statistics, nan_policy=nan_policy, site_weights=site_weights,
+        ).to_numpy(dtype=float)
+
+    def _padded_numeric_dataframe(self) -> pd.DataFrame:
+        """Per-atom numeric descriptor table, padded to ``nmax`` rows with ``pad_value``."""
+        df = self._atom_table()
+        if self.nmax is None:
+            return df
+        if len(self.atoms) > self.nmax:
+            raise ValueError("The Atoms object has more atoms than the nmax value. Increase the value of nmax.")
+        lines_to_fill = self.nmax - len(self.atoms)
+        if lines_to_fill == 0:
+            return df
+        pad_values = np.full((lines_to_fill, len(df.columns)), self.pad_value, dtype=float)
+        df_pad = pd.DataFrame(pad_values, columns=df.columns)
+        return pd.concat([df, df_pad], ignore_index=True)
 
     def get_dataframe(self) -> pd.DataFrame:
         """
         Per-atom descriptor as a pandas DataFrame with one row per atom (in the
         order of ``atoms``) and one column for each selected chemical feature
         followed by each selected geometric feature, plus ``bonded_atoms`` if
-        ``show_bonded_atoms`` is set.  With ``nmax``, zero rows are appended up
-        to ``nmax`` rows.
+        ``show_bonded_atoms`` is set.  With ``nmax``, padded rows (filled with
+        ``pad_value``, default 0.0) are appended up to ``nmax`` rows.
         """
-        df = self._atom_table()
+        df = self._padded_numeric_dataframe()
         if self.show_bonded_atoms:
-            df['bonded_atoms'] = self.bonded_atoms
-
-        if self.nmax:
-            if len(self.atoms) > self.nmax:
-                raise ValueError("The Atoms object has more atoms than the nmax value. Increase the value of nmax.")
-            lines_to_fill = self.nmax - len(self.atoms)
-            columns = list(df.keys())
-            num_columns = len(columns)
-            values_zeros = np.zeros([lines_to_fill, num_columns])
-            df_zeros = pd.DataFrame(values_zeros)
-            df_zeros.columns = columns
-            df_filled = pd.concat([df, df_zeros], ignore_index=True)
-            return df_filled
-        else:
-            return df
-
+            pad_len = len(df) - len(self.atoms)
+            df = df.copy()
+            df['bonded_atoms'] = list(self.bonded_atoms) + [[] for _ in range(pad_len)]
+        return df
 
     def get_vector(self) -> np.ndarray:
         """
-        Per-atom descriptor (``get_dataframe``) flattened row by row; see
-        ``get_feature_names`` for the name of every entry.
+        Numeric per-atom descriptor flattened row by row (``bonded_atoms`` is
+        excluded even if ``show_bonded_atoms=True``); see ``get_feature_names``
+        for the name of every entry.
         """
-        df = self.get_dataframe()
-        return df.values.flatten()
+        return self._padded_numeric_dataframe().to_numpy(dtype=float).ravel()
 
     def get_feature_names(self) -> list[str]:
         """Names of the entries of ``get_vector``: ``atom<k>_<feature>``, row by row."""
-        df = self.get_dataframe()
+        df = self._padded_numeric_dataframe()
         return [f'atom{k}_{name}' for k in range(len(df)) for name in df.columns]
+
+    def get_feature_schema(
+        self,
+        kind: str = 'atoms',
+        *,
+        elements: Sequence[str] | None = None,
+        shells: int = 2,
+        statistics: Sequence[str] = STRUCTURE_STATISTICS,
+    ) -> FeatureSchema:
+        """
+        Strongly typed ``FeatureSchema`` describing every entry of the chosen
+        representation (``'atoms'``, ``'structure'``, or ``'site'``).
+        """
+        el_list = sorted(set(self.chemical_symbols)) if elements is None else list(elements)
+        n_rows = self.nmax if (kind == 'atoms' and self.nmax is not None) else len(self.atoms)
+        config = {
+            'tolerance': self.tolerance,
+            'temperature': self.temperature,
+            'normalization': self.normalization,
+            'cn_max': self.cn_max,
+            'bond_weights': self.bond_weights,
+            'pair_cutoffs': sorted(self.pair_cutoffs.items()) if self.pair_cutoffs else None,
+            'chemical_features': self.chemical_features,
+            'geometric_features': self.geometric_features,
+            'atom_features': self.atom_features,
+        }
+        return build_feature_schema(
+            kind=kind,
+            chemical_features=self.chemical_features,
+            geometric_features=self.geometric_features,
+            atom_features=self.atom_features,
+            elements=el_list,
+            shells=shells,
+            statistics=statistics,
+            n_atoms=n_rows,
+            config=config,
+        )
+
+    def to_graph_dict(self, include_edge_vectors: bool = True) -> dict[str, np.ndarray]:
+        """
+        Framework-agnostic NumPy graph dictionary ready for PyTorch Geometric
+        (``Data(**{k: torch.as_tensor(v) for k, v in qgr.to_graph_dict().items()})``)
+        without importing PyTorch.
+
+        Keys: ``x`` ``(N, F)``, ``edge_index`` ``(2, E)``, ``edge_attr``
+        ``(E, 2)`` (``[distance, relative_strain]``), ``edge_shift`` ``(E, 3)``,
+        ``pos`` ``(N, 3)``, ``z`` ``(N,)``, ``cell`` ``(3, 3)``, and optionally
+        ``edge_vec`` ``(E, 3)``.
+        """
+        pair_list = self._bonded_pairs(with_vectors=include_edge_vectors)
+        shifts = pair_list.shifts.reshape(-1, 3)
+        order = np.lexsort((shifts[:, 2], shifts[:, 1], shifts[:, 0], pair_list.j, pair_list.i))
+        src = pair_list.i[order].astype(np.int64)
+        dst = pair_list.j[order].astype(np.int64)
+        dist = pair_list.distances[order].astype(np.float64)
+        radii = self.covalent_radii
+        rel_strain = dist / (radii[src] + radii[dst]) - 1.0 if len(src) else np.empty(0, dtype=np.float64)
+        edge_attr = np.column_stack([dist, rel_strain]) if len(src) else np.empty((0, 2), dtype=np.float64)
+        result: dict[str, np.ndarray] = {
+            'x': self._atom_table().to_numpy(dtype=np.float64),
+            'edge_index': np.vstack([src, dst]).astype(np.int64),
+            'edge_attr': edge_attr,
+            'edge_shift': shifts[order].astype(np.int64),
+            'pos': np.asarray(self.atoms.get_positions(), dtype=np.float64),
+            'z': np.asarray(self.atoms.get_atomic_numbers(), dtype=np.int64),
+            'cell': np.asarray(self.atoms.cell, dtype=np.float64),
+        }
+        if include_edge_vectors:
+            assert pair_list.vectors is not None
+            result['edge_vec'] = pair_list.vectors[order].astype(np.float64)
+        return result
 
     def get_bonds(self) -> pd.DataFrame:
         """
@@ -524,19 +910,17 @@ class QuasiGraph:
         and translation.  The same for both backends; a ready-made edge list
         for graph models.
         """
-        if self.backend == 'vesin':
-            i, j, shifts, distances = (self.pairs[key] for key in ('i', 'j', 'shifts', 'distances'))
-        else:
-            bonds = self.bonds if self.bonds.ndim == 3 else self.bonds[np.newaxis]
-            distances = self._bond_distances if self.bonds.ndim == 3 else self.distances[np.newaxis]
-            k, i, j = np.nonzero(bonds)
-            offsets = np.asarray(self.get_offsets() if any(self.pbc) else [[0, 0, 0]], dtype=int).reshape(-1, 3)
-            shifts, distances = offsets[k], distances[k, i, j]
-        shifts = np.asarray(shifts, dtype=int).reshape(-1, 3)
-        order = np.lexsort((shifts[:, 2], shifts[:, 1], shifts[:, 0], j, i))
-        return pd.DataFrame({'i': np.asarray(i, dtype=int)[order], 'j': np.asarray(j, dtype=int)[order],
-                             'shift_a': shifts[order, 0], 'shift_b': shifts[order, 1], 'shift_c': shifts[order, 2],
-                             'distance': np.asarray(distances, dtype=float)[order]})
+        pair_list = self._bonded_pairs()
+        shifts = pair_list.shifts.reshape(-1, 3)
+        order = np.lexsort((shifts[:, 2], shifts[:, 1], shifts[:, 0], pair_list.j, pair_list.i))
+        return pd.DataFrame({
+            'i': pair_list.i[order].astype(int),
+            'j': pair_list.j[order].astype(int),
+            'shift_a': shifts[order, 0].astype(int),
+            'shift_b': shifts[order, 1].astype(int),
+            'shift_c': shifts[order, 2].astype(int),
+            'distance': pair_list.distances[order].astype(float),
+        })
 
     def to_networkx(self) -> Any:
         """

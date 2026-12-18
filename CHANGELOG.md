@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 26.12.2
+
+### Fixed & Improved (Backward-Compatible)
+- Single-pass `vesin` neighbor search and lazy per-feature geometric computation (eliminates redundant `CN_smooth` neighbor queries and dense distance-tensor allocations when `CN_smooth` is not requested).
+- Lazy `offsets` computation for `backend="vesin"` and unified internal `_PairList` path for `get_bonds()` and `get_site_environment()`.
+- Explicit home-cell `(i == j, shift == (0, 0, 0))` self-pair masking plus `CoincidentAtomsWarning` when distinct atoms or images are closer than `1e-8` Å.
+- `get_vector()` and `get_feature_names()` remain strictly numeric when `show_bonded_atoms=True`.
+- Explicit `nan_policy` (`"propagate"` / `"omit"`) on `get_structure_features()` and `get_site_environment()`, and optional `pad_value` (default `0.0`) for `nmax` padding.
+- Hardened `QuasiGraphFeaturizer`: `check_is_fitted` (`NotFittedError`), analytical `feature_schema_` / `feature_names_out_` in `fit()`, `_parameter_constraints`, `handle_unknown_elements`, and empty `transform([])` support.
+- Optimized `batch.featurize`: minimal numeric IPC payloads, `OMP_NUM_THREADS=1` worker initialization, `parallel_backend="threads" | "processes" | "auto"`, streaming `chunk_size`, and content-addressed disk caching (`cache_dir`).
+- Updated `requires-python` to `>=3.14`.
+
+### Added (Opt-In)
+- `FeatureSchema`, `FeatureMeta`, and `FeatureDomain` (`quasigraph.schema`) with JSON serialization, exposed via `QuasiGraph.get_feature_schema()` and `QuasiGraphFeaturizer.feature_schema_`.
+- Opt-in smooth & 3-body geometric descriptors (`ALL_GEOMETRIC_FEATURES`, `SMOOTH_GEOMETRIC_FEATURES`, `ANGULAR_GEOMETRIC_FEATURES`): `GCN_smooth`, `bond_mean_smooth`, `bond_strain_smooth`, `q4_smooth`, `q6_smooth`, `angle_mean`, `angle_std`, `q4`, `q6` (leaving `GEOMETRIC_FEATURES` unchanged).
+- Opt-in `pair_cutoffs`, `bond_weights="fermi" | "econ"`, `site_weights` on `get_structure_features()`, `atom_features` from `atoms.arrays`, `d_electrons` chemical feature, and `register_chemical_feature()`.
+- Analytical spatial gradients `QuasiGraph.get_geometric_gradients()` (`quasigraph.gradients`) for smooth descriptors.
+- Zero-dependency PyTorch Geometric-ready `QuasiGraph.to_graph_dict()`.
+- Optional explainability package `quasigraph.explain` (`pip install quasigraph[explain]`): `QuasiGraphExplainer`, `ExplanationResult`, collinearity audits, grouped `PartitionExplainer`, TreeSHAP interactions, clustered permutation importance, 1D/2D ALE & PDP/ICE, and 3D `.extxyz` / `.cif` / Chemiscope `.json.gz` export.
+- Benchmark script (`benchmarks/bench_backends.py`) and end-to-end adsorption XAI example (`examples/explain_adsorption_workflow.py`).
+
+## 26.12.1
 
 ### Changed (may change results or break code)
 

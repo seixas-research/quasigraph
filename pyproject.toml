@@ -10,7 +10,7 @@ authors = [
 ]
 description = "quasigraph: Chemical and Geometric Descriptor Toolkit for Machine Learning Models."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 dependencies = [
     'numpy',
     'pandas',
@@ -19,10 +19,7 @@ dependencies = [
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Chemistry",
@@ -31,11 +28,12 @@ classifiers = [
 
 [project.optional-dependencies]
 ml = ['scikit-learn']
+explain = ['shap>=0.46', 'scipy', 'scikit-learn']
 pymatgen = ['pymatgen']
 graph = ['networkx']
 mendeleev = ['mendeleev']
 test = ['pytest', 'scikit-learn', 'networkx']
-dev = ['quasigraph[test,mendeleev]', 'ruff', 'mypy']
+dev = ['quasigraph[test,explain,mendeleev]', 'ruff', 'mypy']
 
 [project.urls]
 "Homepage" = "https://github.com/seixas-research/quasigraph"

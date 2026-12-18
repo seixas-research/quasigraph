@@ -14,9 +14,32 @@ All functions are pure NumPy and operate on plain arrays, so they can be
 tested and reused independently of ASE.
 """
 
+import warnings
 from itertools import product
 
 import numpy as np
+
+
+class CoincidentAtomsWarning(UserWarning):
+    """Two distinct atoms (or periodic images) are coincident (distance < 1e-8 A)."""
+
+
+def _home_offset_index(offsets_list):
+    """Index of the home-cell offset ``[0, 0, 0]`` in ``offsets_list``, or None."""
+    for idx, offset in enumerate(offsets_list):
+        if offset[0] == 0 and offset[1] == 0 and offset[2] == 0:
+            return idx
+    return None
+
+
+def _warn_if_coincident(distances, self_mask, stacklevel=3):
+    """Warn if any non-self pair is closer than 1e-8 A."""
+    if distances.size and np.any((distances < 1e-8) & ~self_mask):
+        warnings.warn(
+            "Two distinct atoms (or periodic images) are coincident (distance < 1e-8 A).",
+            CoincidentAtomsWarning,
+            stacklevel=stacklevel,
+        )
 
 
 def periodic_offsets(offsets):
@@ -75,24 +98,64 @@ def distance_tensor(positions, cell, offsets_list):
     return np.linalg.norm(displacements, axis=-1)
 
 
-def bond_threshold(covalent_radii, tolerance):
-    """(n_atoms, n_atoms) matrix of maximum bond lengths ``(1 + tol) * (r_i + r_j)``."""
+def bond_threshold(covalent_radii, tolerance, symbols=None, pair_cutoffs=None):
+    """
+    (n_atoms, n_atoms) matrix of maximum bond lengths ``(1 + tol) * (r_i + r_j)``,
+    with optional symmetric element-pair overrides from ``pair_cutoffs``.
+    """
     covalent_radii = np.asarray(covalent_radii, dtype=float)
-    return (1 + tolerance) * (covalent_radii[:, np.newaxis] + covalent_radii)
+    threshold = (1 + tolerance) * (covalent_radii[:, np.newaxis] + covalent_radii)
+    if pair_cutoffs and symbols is not None:
+        normalized = _normalize_pair_cutoffs(pair_cutoffs)
+        sym_arr = np.asarray(symbols)
+        for (el_a, el_b), cutoff in normalized.items():
+            mask_a = sym_arr == el_a
+            mask_b = sym_arr == el_b
+            if mask_a.any() and mask_b.any():
+                threshold[np.ix_(mask_a, mask_b)] = cutoff
+                threshold[np.ix_(mask_b, mask_a)] = cutoff
+    return threshold
+
+
+def _normalize_pair_cutoffs(pair_cutoffs):
+    """Validate and canonicalize ``{(el_a, el_b): cutoff}`` into a symmetric dict."""
+    normalized = {}
+    for pair, value in pair_cutoffs.items():
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError(f"pair_cutoffs keys must be (element_a, element_b) tuples, got {pair!r}")
+        cutoff = float(value)
+        if cutoff < 0:
+            raise ValueError(f"pair_cutoffs values must be non-negative, got {cutoff} for {pair!r}")
+        a, b = str(pair[0]), str(pair[1])
+        key = (a, b) if a <= b else (b, a)
+        normalized[key] = cutoff
+    return normalized
 
 
 def bonds_from_distance_matrix(distances, threshold):
     """Boolean (n_atoms, n_atoms) bond matrix; an atom is never bonded to itself."""
-    bonds = distances <= threshold
-    np.fill_diagonal(bonds, False)
-    return bonds
+    self_mask = np.eye(len(distances), dtype=bool)
+    _warn_if_coincident(distances, self_mask)
+    return (distances <= threshold) & ~self_mask
 
 
-def bonds_from_distance_tensor(distances, threshold):
+def bonds_from_distance_tensor(distances, threshold, offsets_list=None):
     """
-    Boolean (n_offsets, n_atoms, n_atoms) bond tensor.  Zero distances (an atom
-    and its own image in the home cell) are never bonds.
+    Boolean (n_offsets, n_atoms, n_atoms) bond tensor.  An atom is never bonded
+    to itself in the home cell ``[0, 0, 0]``, while periodic self-images and
+    distinct atoms within ``threshold`` are kept.
     """
+    if offsets_list is not None:
+        self_mask = np.zeros(distances.shape, dtype=bool)
+        k0 = _home_offset_index(offsets_list)
+        if k0 is not None:
+            idx = np.arange(distances.shape[1])
+            self_mask[k0, idx, idx] = True
+        _warn_if_coincident(distances, self_mask)
+        return (~self_mask) & (distances <= threshold[np.newaxis, :, :])
+    n = distances.shape[1]
+    diag = np.eye(n, dtype=bool)[np.newaxis, :, :]
+    _warn_if_coincident(distances, diag)
     return (0 < distances) & (distances <= threshold[np.newaxis, :, :])
 
 
@@ -174,7 +237,47 @@ def _per_atom(values, bonds):
     return values[:, np.newaxis] if bonds.ndim == 2 else values[np.newaxis, :, np.newaxis]
 
 
-def smooth_coordination_numbers(distances, threshold, temperature):
+def _cosine_taper(distances, r_on, r_cut):
+    """C^1/C^2 cosine envelope: 1 for d <= r_on, smoothly 0 for d >= r_cut."""
+    if r_cut <= r_on:
+        return (distances <= r_cut).astype(float)
+    u = np.clip((distances - r_on) / (r_cut - r_on), 0.0, 1.0)
+    return 0.5 * (1.0 + np.cos(np.pi * u))
+
+
+def smooth_weights(distances, threshold, temperature, offsets_list=None, taper_cutoff=None):
+    """
+    Per-pair Fermi sigmoid weights centred on ``threshold`` with width
+    ``temperature``, masking out the home-cell self-pair.  When ``taper_cutoff``
+    is set (and ``temperature > 0``), multiplies by a cosine envelope tapering
+    smoothly to 0 at ``taper_cutoff``.
+    """
+    distances = np.asarray(distances, dtype=float)
+    if temperature < 0:
+        raise ValueError("temperature must be non-negative")
+    if temperature == 0:
+        weights = (distances <= threshold).astype(float)
+    else:
+        # sigmoid(x) written with tanh to avoid overflow in exp for large |x|
+        x = (threshold - distances) / temperature
+        weights = 0.5 * (1 + np.tanh(0.5 * x))
+        if taper_cutoff is not None:
+            r_on = max(0.0, float(taper_cutoff) - 5.0 * temperature)
+            weights = weights * _cosine_taper(distances, r_on, float(taper_cutoff))
+    if weights.ndim == 2:
+        np.fill_diagonal(weights, 0.0)
+    elif offsets_list is not None:
+        k0 = _home_offset_index(offsets_list)
+        if k0 is not None:
+            weights = weights.copy()
+            idx = np.arange(weights.shape[1])
+            weights[k0, idx, idx] = 0.0
+    else:
+        weights = np.where(distances > 0, weights, 0.0)
+    return weights
+
+
+def smooth_coordination_numbers(distances, threshold, temperature, offsets_list=None):
     """
     Coordination number with a continuous bond weight instead of a hard count.
 
@@ -188,23 +291,39 @@ def smooth_coordination_numbers(distances, threshold, temperature):
     inside it and ~0.05 one ``3 * temperature`` outside it.  As
     ``temperature -> 0`` the weight becomes the step ``d_ij <= r_c`` and the
     smooth CN equals the standard CN; ``temperature = 0`` returns that limit
-    exactly.  An atom never contributes to itself (zero distances are skipped,
-    as in the hard CN), and periodic images count separately.
+    exactly.  An atom never contributes to itself in the home cell, and periodic
+    images count separately.
     """
-    distances = np.asarray(distances, dtype=float)
-    if temperature < 0:
-        raise ValueError("temperature must be non-negative")
-    if temperature == 0:
-        weights = (distances <= threshold).astype(float)
-    else:
-        # sigmoid(x) written with tanh to avoid overflow in exp for large |x|
-        x = (threshold - distances) / temperature
-        weights = 0.5 * (1 + np.tanh(0.5 * x))
-    if weights.ndim == 2:
-        np.fill_diagonal(weights, 0.0)
-    else:
-        weights = np.where(distances > 0, weights, 0.0)
+    weights = smooth_weights(distances, threshold, temperature, offsets_list=offsets_list)
     return weights.sum(axis=_neighbor_axes(weights))
+
+
+def smooth_gcn(weights, cn_smooth, normalization=True, cn_max=None):
+    """Generalized coordination number using continuous bond weights ``weights``."""
+    cn_smooth = np.asarray(cn_smooth, dtype=float)
+    norm_cn = _gcn_norm(cn_smooth, normalization, cn_max)
+    w_matrix = weights if weights.ndim == 2 else weights.sum(axis=0)
+    return (w_matrix @ cn_smooth) / norm_cn
+
+
+def smooth_bond_mean(distances, weights):
+    """Weight-averaged bond length per atom (0 when total weight is negligible)."""
+    axes = _neighbor_axes(weights)
+    w_sum = weights.sum(axis=axes)
+    has_w = w_sum > 1e-15
+    safe_w = np.where(has_w, w_sum, 1.0)
+    return np.where(has_w, (weights * distances).sum(axis=axes) / safe_w, 0.0)
+
+
+def smooth_bond_strain(distances, weights, covalent_radii):
+    """Weight-averaged relative bond strain ``d / (r_i + r_j) - 1`` per atom."""
+    covalent_radii = np.asarray(covalent_radii, dtype=float)
+    ideal = covalent_radii[:, np.newaxis] + covalent_radii
+    axes = _neighbor_axes(weights)
+    w_sum = weights.sum(axis=axes)
+    has_w = w_sum > 1e-15
+    safe_w = np.where(has_w, w_sum, 1.0)
+    return np.where(has_w, (weights * (distances / ideal - 1.0)).sum(axis=axes) / safe_w, 0.0)
 
 
 def bond_length_statistics(distances, bonds):

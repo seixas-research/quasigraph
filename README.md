@@ -8,12 +8,12 @@
 
 # Installation
 
-The easiest method to install quasigraph is by utilizing pip (Python 3.10 or newer):
+The easiest method to install quasigraph is by utilizing pip (Python 3.14 or newer):
 ```bash
 $ pip install quasigraph
 ```
 
-Optional extras: `quasigraph[ml]` (scikit-learn transformer), `quasigraph[pymatgen]` (pymatgen input), `quasigraph[graph]` (networkx export), `quasigraph[mendeleev]` (`get_element`), `quasigraph[dev]` (tests, ruff, mypy).
+Optional extras: `quasigraph[ml]` (scikit-learn transformer), `quasigraph[explain]` (Shapley explainability & 3D attribution export), `quasigraph[pymatgen]` (pymatgen input), `quasigraph[graph]` (networkx export), `quasigraph[mendeleev]` (`get_element`), `quasigraph[dev]` (tests, explain, ruff, mypy).
 
 # Getting started
 
@@ -45,7 +45,7 @@ The descriptor can be separated into two parts, a chemical part and a geometric 
 
 ## Chemical part
 
-The chemical part of the descriptor uses element properties from the [Mendeleev library](https://github.com/lmmentel/mendeleev), bundled with quasigraph as a table. By default it holds the valence electron concentration (`VEC`), atomic radius (Å), Pauling electronegativity and electron affinity (eV) of every atom; `chemical_features` selects others among `AVAILABLE_FEATURES` (`group`, `period`, `atomic_weight`, `covalent_radius`, `atomic_radius`, `vdw_radius`, `en_pauling`, `electron_affinity`, `dipole_polarizability`, `VEC`).
+The chemical part of the descriptor uses element properties from the [Mendeleev library](https://github.com/lmmentel/mendeleev), bundled with quasigraph as a table. By default it holds the valence electron concentration (`VEC`), atomic radius (Å), Pauling electronegativity and electron affinity (eV) of every atom; `chemical_features` selects others among `AVAILABLE_FEATURES` (`group`, `period`, `atomic_weight`, `covalent_radius`, `atomic_radius`, `vdw_radius`, `en_pauling`, `electron_affinity`, `dipole_polarizability`, `VEC`, `d_electrons`). Custom per-element properties can be added with `register_chemical_feature(name, mapping_or_fn)`, and per-atom electronic/magnetic arrays from `atoms.arrays` (e.g. magnetic moments or Bader charges) can be included via `atom_features=[...]`.
 
 For example, for methanol (CH<sub>3</sub>OH) we have the table:
 
@@ -166,19 +166,23 @@ scores = cross_val_score(model, structures, y, cv=5)
 
 `fit` fixes the element list from the training structures; `get_feature_names_out()` names the columns and `set_output(transform="pandas")` returns DataFrames.
 
-## Bond graph
+## Bond graph, GNN export, smooth/3-body physics & explainability
 
-`get_bonds()` returns the bonds as an edge list (`i`, `j`, lattice translation `shift_a/b/c`, `distance`; every bond in both directions), and `to_networkx()` the bond graph as a `networkx.MultiGraph` with the per-atom features as node attributes (`pip install quasigraph[graph]`).
+- **Bond graph & GNN export:** `get_bonds()` returns the edge list (`i`, `j`, `shift_a/b/c`, `distance`), `to_networkx()` returns a `networkx.MultiGraph` (`pip install quasigraph[graph]`), and `to_graph_dict()` returns a zero-dependency NumPy dictionary (`x`, `edge_index`, `edge_attr`, `edge_shift`, `edge_vec`, `pos`, `z`, `cell`) ready for PyTorch Geometric.
+- **Opt-in extended physics:** `ALL_GEOMETRIC_FEATURES` adds smooth descriptors (`GCN_smooth`, `bond_mean_smooth`, `bond_strain_smooth`, `q4_smooth`, `q6_smooth`) and 3-body/orientational descriptors (`angle_mean`, `angle_std`, `q4`, `q6`) while leaving `GEOMETRIC_FEATURES` unchanged for backward compatibility. Optional `pair_cutoffs`, `bond_weights='fermi' | 'econ'`, `site_weights='surface'` (on `get_structure_features`), and analytical spatial gradients `get_geometric_gradients()` are also available.
+- **Provenance & explainability (`pip install quasigraph[explain]`):** `QuasiGraph.get_feature_schema()` and `QuasiGraphFeaturizer.feature_schema_` provide machine-readable `FeatureSchema` metadata. `QuasiGraphExplainer` computes Shapley decompositions by physical domain, descriptor family, coordination shell, and element, handles collinearity via VIF/Spearman audits, grouped `PartitionExplainer`, clustered permutation importance, and 1D/2D ALE/PDP, and exports 3D per-atom attributions to `.extxyz`, `.cif`, and Chemiscope `.json.gz` (see `examples/explain_adsorption_workflow.py`).
 
 # Package structure
 
-- `quasigraph.quasigraph.QuasiGraph` – user-facing class; holds an ASE `Atoms` object as `atoms` (it is no longer an `Atoms` subclass) and exposes `get_dataframe()` / `get_vector()`, `get_structure_features()`, `get_site_environment()`, `get_bonds()` plus the attributes `cn`, `gcn`, `bonded_atoms`, `adjacency` and, with the dense backend, `bonds`, `distances` (non-periodic) and `distances_tensor` (periodic).
-- `quasigraph.geometry` – pure NumPy functions for distances, bonds, CN and GCN (`distance_matrix`, `distance_tensor`, `bonds_from_distance_matrix`, `coordination_numbers`, `generalized_coordination_numbers`, ...). They take plain arrays and can be reused without ASE.
-- `quasigraph.neighbors` – the same features computed from a sparse pair list found with vesin (`neighbor_pairs`, `coordination_numbers`, `bond_length_statistics`, ...), used by `backend="vesin"`.
-- `quasigraph.elements` – chemical features (`get_feature`) from the bundled table `quasigraph/data/elements.json`, built from the [Mendeleev library](https://github.com/lmmentel/mendeleev) by `scripts/build_element_table.py`, so results do not depend on the installed Mendeleev version.
-- `quasigraph.ptable` – hand-curated tables (`VEC`, `CONFIG`) not available in Mendeleev.
-- `quasigraph.batch` – `featurize`, descriptors of a dataset.
-- `quasigraph.estimators` – `QuasiGraphFeaturizer`, the scikit-learn transformer.
+- `quasigraph.quasigraph.QuasiGraph` – user-facing class; holds an ASE `Atoms` object as `atoms` and exposes `get_dataframe()` / `get_vector()`, `get_structure_features()`, `get_site_environment()`, `get_bonds()`, `to_graph_dict()`, `get_feature_schema()`, and `get_geometric_gradients()`.
+- `quasigraph.geometry` – pure NumPy dense backend and periodic shell helpers.
+- `quasigraph.neighbors` – sparse `vesin` backend, Hoppe ECoN weights, 3-body bond-angle statistics, and Steinhardt `q4`/`q6`.
+- `quasigraph.gradients` – analytical spatial gradients `d(feature_i)/d(R_k)` for smooth descriptors.
+- `quasigraph.schema` – `FeatureSchema`, `FeatureMeta`, and `FeatureDomain` provenance registry.
+- `quasigraph.elements` / `quasigraph.ptable` – bundled chemical properties (`data/elements.json`), `d_electrons`, and `register_chemical_feature`.
+- `quasigraph.batch` – `featurize` with lightweight IPC, thread/process parallelism, streaming `chunk_size`, and optional `.npz` disk caching (`cache_dir`).
+- `quasigraph.estimators` – scikit-learn compliant `QuasiGraphFeaturizer`.
+- `quasigraph.explain` – optional Shapley explainability, collinearity diagnostics, 1D/2D ALE/PDP, and 3D `.extxyz`/`.cif`/Chemiscope export.
 
 # Development
 

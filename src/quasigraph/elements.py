@@ -21,12 +21,13 @@ Pauling electronegativity of Ne) becomes NaN, with a warning.
 
 import json
 import warnings
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
-from .ptable import VEC
+from .ptable import CONFIG, VEC
 
 _TABLE_PATH = Path(__file__).resolve().parent / 'data' / 'elements.json'
 
@@ -66,9 +67,17 @@ def _table_property(name, divisor=1):
     return lookup
 
 
+def _d_electrons(symbol: str) -> float | None:
+    """Valence d-electron count from ``ptable.CONFIG`` (0 for s/p/f-block elements)."""
+    cfg = CONFIG.get(symbol)
+    if cfg is None:
+        return None
+    return float(cfg[2]) if cfg[1] == 2 else 0.0
+
+
 # Mapping from feature name to a function that returns the property (None if
 # unknown) given an element symbol.  Radii are converted from pm to angstrom.
-FEATURE_FUNCTIONS = {
+FEATURE_FUNCTIONS: dict[str, Callable[[str], float | None]] = {
     'group': _table_property('group_id'),
     'period': _table_property('period'),
     'atomic_weight': _table_property('atomic_weight'),
@@ -79,9 +88,31 @@ FEATURE_FUNCTIONS = {
     'electron_affinity': _table_property('electron_affinity'),
     'dipole_polarizability': _table_property('dipole_polarizability'),
     'VEC': lambda sym: VEC.get(sym),
+    'd_electrons': _d_electrons,
 }
 
 AVAILABLE_FEATURES = list(FEATURE_FUNCTIONS.keys())
+
+
+def register_chemical_feature(name: str, source: Mapping[str, float | None] | Callable[[str], float | None]) -> None:
+    """
+    Register a custom per-element chemical feature (dict of symbol -> value or
+    callable ``symbol -> float | None``) so it can be requested via
+    ``chemical_features=[..., name]``.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError("Feature name must be a non-empty string")
+    if isinstance(source, Mapping):
+        mapping = dict(source)
+        lookup: Callable[[str], float | None] = mapping.get
+    elif callable(source):
+        lookup = source
+    else:
+        raise TypeError("source must be a mapping or callable")
+    FEATURE_FUNCTIONS[name] = lookup
+    if name not in AVAILABLE_FEATURES:
+        AVAILABLE_FEATURES.append(name)
+    get_feature.cache_clear()
 
 
 def validate_features(features):
